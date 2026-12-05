@@ -92,7 +92,11 @@ async def _run(
         counts["skipped"] = db.skip_published_before(now - MAX_AGE, "older than 14 days")
         logger.info("Skipped {} videos older than 14 days", counts["skipped"])
 
-    pending = [v for v in db.get_unprocessed_videos() if v["summary"] is None]
+    cutoff = now - MAX_AGE
+    pending = [
+        v for v in db.get_unprocessed_videos()
+        if v["summary"] is None and datetime.fromisoformat(v["published_at"]) >= cutoff
+    ]  # in a dry run nothing was skipped above: the age limit still holds (Codex r1)
     pending.sort(key=lambda v: (v["published_at"], v["video_id"]), reverse=True)  # newest first
     blocked = None
     for i, video_row in enumerate(pending[:MAX_PER_RUN], 1):

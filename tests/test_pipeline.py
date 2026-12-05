@@ -191,3 +191,29 @@ async def test_dry_run_stores_and_delivers_nothing(db, tmp_path, capsys):
     assert row["summary"] is None and row["processed_at"] is None
     assert _runs(db) == []
     assert "summary of vid00000001" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+async def test_each_delivery_gets_a_rising_sequence_whatever_the_clock_says(db, tmp_path):
+    # Codex r1 P1: a wall-clock cursor misses rows delivered after the clock steps back
+    pk = _channel(db)
+    with _patched([_video(pk, "vid00000001"), _video(pk, "vid00000002")], _summarizer()):
+        await _run(db, tmp_path)
+    with patch("yt_digest.db.datetime") as fake:
+        fake.now.return_value = datetime(2020, 1, 1, tzinfo=timezone.utc)  # the clock went back years
+        fake.fromisoformat = datetime.fromisoformat
+        with _patched([_video(pk, "vid00000003")], _summarizer()):
+            await _run(db, tmp_path)
+    seqs = {v: db.get_video(v)["delivered_seq"] for v in ("vid00000001", "vid00000002", "vid00000003")}
+    assert sorted(seqs.values()) == [1, 2, 3] and seqs["vid00000003"] == 3
+
+
+@pytest.mark.asyncio
+async def test_dry_run_never_summarizes_a_video_older_than_14_days(db, tmp_path):
+    # Codex r1 P2: dry-run skipped nothing and summarized a 90-day-old video
+    pk = _channel(db)
+    summarizer = _summarizer()
+    with _patched([_video(pk, "old00000001", days_old=90)], summarizer):
+        await _run(db, tmp_path, dry_run=True)
+    summarizer.summarize.assert_not_called()
+    assert db.get_video("old00000001")["skipped_at"] is None  # and dry-run writes no skip either

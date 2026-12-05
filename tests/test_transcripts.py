@@ -59,3 +59,26 @@ async def test_missing_captions_are_an_ordinary_failure():
 async def test_empty_captions_are_a_failure_not_an_empty_summary():
     with pytest.raises(RuntimeError, match="no usable"):
         await YouTubeCaptions(api=FakeApi([Snippet("  ")])).fetch("https://www.youtube.com/watch?v=R1ObuFuCFZs")
+
+
+def test_every_caption_request_has_a_timeout():
+    # Codex r1 P2: requests without a timeout let one stalled video hold up the whole run
+    from yt_digest.transcripts import TIMEOUT_S, YouTubeCaptions
+
+    session = YouTubeCaptions().api._fetcher._http_client
+    seen = {}
+
+    def fake_request(self, method, url, **kw):
+        seen.update(kw)
+        raise RuntimeError("stop")
+
+    import requests
+
+    original = requests.Session.request
+    requests.Session.request = fake_request
+    try:
+        with pytest.raises(RuntimeError):
+            session.get("https://www.youtube.com/watch?v=R1ObuFuCFZs")
+    finally:
+        requests.Session.request = original
+    assert seen.get("timeout") == TIMEOUT_S

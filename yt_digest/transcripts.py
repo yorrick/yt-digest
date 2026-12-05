@@ -3,11 +3,20 @@ import re
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
+import requests
 from youtube_transcript_api import RequestBlocked, YouTubeTranscriptApi
+
+TIMEOUT_S = 30  # per HTTP request; the library sets none, so one stalled video held up the run (Codex r1)
 
 
 class CaptionsBlocked(RuntimeError):
     """YouTube refused the request itself (not this video): stop fetching for the rest of the run."""
+
+
+class _TimeoutSession(requests.Session):
+    def request(self, method, url, *args, **kwargs):  # type: ignore[override]
+        kwargs.setdefault("timeout", TIMEOUT_S)
+        return super().request(method, url, *args, **kwargs)
 
 
 class YouTubeCaptions:
@@ -17,7 +26,7 @@ class YouTubeCaptions:
     rounds three hours apart, 24 of 25 on the Mac (one RequestBlocked that cleared by the next round)."""
 
     def __init__(self, api: Any = None):
-        self.api = api if api is not None else YouTubeTranscriptApi()
+        self.api = api if api is not None else YouTubeTranscriptApi(http_client=_TimeoutSession())
 
     async def fetch(self, video_url: str) -> str:
         # VideoInfo constructs canonical watch URLs from RSS video IDs.

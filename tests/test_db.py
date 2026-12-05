@@ -231,3 +231,30 @@ def test_store_summary_and_mark_processed(db):
     row = db.get_video("abc123")
     assert row["processed_at"] is not None
     assert row["cluster"] == "AI Coding"
+
+
+def test_the_third_failure_skips_the_video_in_the_same_transaction(db):
+    # Codex r1 P2: the count and the skip were two commits; a crash between them allowed a fourth try
+    from datetime import datetime, timezone
+
+    from yt_digest.models import ChannelInfo, VideoInfo
+
+    db.insert_channel(ChannelInfo(name="F", youtube_handle="@F", channel_id="UC1"))
+    pk = db.get_active_channels()[0]["id"]
+    db.insert_video(VideoInfo(video_id="vid00000001", channel_pk=pk, title="t", published_at=datetime.now(timezone.utc)))
+    statements = []
+    real_connect = db._connect
+
+    def traced():
+        conn = real_connect()
+        conn.set_trace_callback(statements.append)
+        return conn
+
+    db._connect = traced
+    for _ in range(3):
+        statements.clear()
+        db.record_failure("vid00000001")
+    writes = [s for s in statements if s.lstrip().upper().startswith("UPDATE")]
+    assert len(writes) == 1  # count and skip in one statement
+    row = db.get_video("vid00000001")
+    assert row["summarization_fail_count"] == 3 and row["skip_reason"] == "failed 3 times"

@@ -29,8 +29,8 @@ Captions come from YouTube's own caption track, English only, through youtube-tr
 
 1. New videos from the channels' RSS feeds are inserted.
 2. Pending videos published more than 14 days ago are skipped (kept, never deleted): they are not news anymore, and skipping them comes before any caption fetch.
-3. At most 30 pending videos, newest first, get captions and a summary. A failed caption or summary counts one try; after 3 the video is skipped. If YouTube blocks the requests themselves, captions stop for the rest of the run, no try is counted, and the run ends unsuccessfully.
-4. Summarized videos are grouped by topic and delivered in one transaction: `processed_at` and `cluster` are set together. The agent hub reads delivered rows after its cursor over ssh, read-only; rows are never deleted.
+3. At most 30 pending videos, newest first, get captions and a summary. A failed caption or summary counts one try; the third skips the video in the same statement. Each caption request times out after 30 s. If YouTube blocks the requests themselves, captions stop for the rest of the run, no try is counted, and the run ends unsuccessfully.
+4. Summarized videos are grouped by topic and delivered in one transaction: `processed_at`, `cluster` and `delivered_seq` (a number that only rises, one per video) are set together. The agent hub reads rows with `delivered_seq` above its cursor over ssh, read-only; rows are never deleted.
 5. A row in `runs` records each run's counts, whether it succeeded, and its error, so the hub can tell a failing or dead job.
 
 Full transcripts are sent without silent truncation; a transcript above 500,000 characters counts as a failed try.

@@ -54,7 +54,9 @@ class Database:
             except sqlite3.OperationalError:
                 pass  # column already exists
             # Skipped videos are kept, never deleted: too old to be news, or failed too many times.
-            for column in ("skipped_at TIMESTAMP", "skip_reason TEXT"):
+            # delivered_seq: a number that only rises, one per delivered video; the hub's cursor (a wall-clock
+            # timestamp can step back and hide a delivery behind the cursor for good, Codex r1)
+            for column in ("skipped_at TIMESTAMP", "skip_reason TEXT", "delivered_seq INTEGER"):
                 try:
                     conn.execute(f"ALTER TABLE videos ADD COLUMN {column}")
                 except sqlite3.OperationalError:
@@ -160,14 +162,27 @@ class Database:
             )
 
     def deliver(self, clusters: list[tuple[str, str]]) -> None:
-        """Hand summarized videos to the agent hub: processed_at and topic for the whole batch in one transaction.
-        The hub reads processed rows after its cursor (over ssh, read-only); rows are never deleted."""
+        """Hand summarized videos to the agent hub in one transaction: processed_at, topic and a delivered_seq that
+        only rises. The hub reads rows with delivered_seq above its cursor (over ssh, read-only); rows are never
+        deleted."""
         now = datetime.now(timezone.utc).isoformat()
-        with self._connect() as conn:
-            conn.executemany(
-                "UPDATE videos SET processed_at = ?, cluster = ? WHERE video_id = ? AND processed_at IS NULL",
-                [(now, cluster, vid) for vid, cluster in clusters],
-            )
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            seq = conn.execute("SELECT COALESCE(MAX(delivered_seq), 0) FROM videos").fetchone()[0]
+            for vid, cluster in clusters:
+                cur = conn.execute(
+                    "UPDATE videos SET processed_at = ?, cluster = ?, delivered_seq = ? "
+                    "WHERE video_id = ? AND processed_at IS NULL",
+                    (now, cluster, seq + 1, vid),
+                )
+                seq += cur.rowcount
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
 
     def skip_published_before(self, cutoff: datetime, reason: str) -> int:
         """Mark pending videos published before `cutoff` as skipped (kept, not deleted); returns how many."""
@@ -180,20 +195,20 @@ class Database:
         return len(old)
 
     def record_failure(self, video_id: str) -> int:
-        """Count one failed caption or summary attempt; at MAX_SUMMARIZATION_ATTEMPTS the video is skipped.
-        Returns the new count."""
+        """Count one failed caption or summary attempt; at MAX_SUMMARIZATION_ATTEMPTS the video is skipped in the
+        same statement (two commits let a crash between them allow a fourth try, Codex r1). Returns the new count."""
+        now = datetime.now(timezone.utc).isoformat()
         with self._connect() as conn:
-            conn.execute(
-                "UPDATE videos SET summarization_fail_count = summarization_fail_count + 1 WHERE video_id = ?",
-                (video_id,),
-            )
             row = conn.execute(
-                "SELECT summarization_fail_count FROM videos WHERE video_id = ?", (video_id,)
+                """UPDATE videos SET summarization_fail_count = summarization_fail_count + 1,
+                       skipped_at = CASE WHEN summarization_fail_count + 1 >= ?1 THEN ?2 ELSE skipped_at END,
+                       skip_reason = CASE WHEN summarization_fail_count + 1 >= ?1
+                           THEN 'failed ' || (summarization_fail_count + 1) || ' times' ELSE skip_reason END
+                   WHERE video_id = ?3
+                   RETURNING summarization_fail_count""",
+                (MAX_SUMMARIZATION_ATTEMPTS, now, video_id),
             ).fetchone()
-        count = int(row[0]) if row else 0
-        if count >= MAX_SUMMARIZATION_ATTEMPTS:
-            self._skip([video_id], f"failed {count} times")
-        return count
+        return int(row[0]) if row else 0
 
     def _skip(self, video_ids: list[str], reason: str) -> None:
         now = datetime.now(timezone.utc).isoformat()
