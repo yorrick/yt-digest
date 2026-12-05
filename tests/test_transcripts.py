@@ -1,55 +1,61 @@
-import json
-
-import httpx
 import pytest
+from youtube_transcript_api import IpBlocked, RequestBlocked, TranscriptsDisabled
 
-from yt_digest.transcripts import ApifyTranscripts
-
-
-VIDEO_URL = "https://www.youtube.com/watch?v=bA8WeHYmJko"
+from yt_digest.transcripts import CaptionsBlocked, YouTubeCaptions
 
 
-@pytest.mark.asyncio
-async def test_apify_fetches_only_requested_video_captions():
-    def handler(request):
-        assert request.headers["Authorization"] == "Bearer test-key"
-        assert request.url.params["maxTotalChargeUsd"] == "0.05"
-        assert request.url.params["timeout"] == "120"
-        body = json.loads(request.content)
-        assert body["videoUrl"] == VIDEO_URL
-        assert body["targetLanguage"] == "en"
-        return httpx.Response(200, json=[{
-            "data": [
-                {"start": "0", "dur": "2", "text": "Complete"},
-                {"start": "2", "dur": "2", "text": "spoken transcript"}
-            ]
-        }])
-    client = ApifyTranscripts(api_key="test-key", transport=httpx.MockTransport(handler))
-    assert await client.fetch(VIDEO_URL) == "Complete spoken transcript"
+class Snippet:
+    def __init__(self, text: str):
+        self.text = text
+
+
+class FakeApi:
+    def __init__(self, result=None, error=None):
+        self.result, self.error, self.calls = result, error, []
+
+    def fetch(self, video_id, languages):
+        self.calls.append((video_id, languages))
+        if self.error:
+            raise self.error
+        return self.result
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("payload", [
-    [], {"error": "actor failed"},
-    [{"data": [{"text": "Valid"}, {"text": None}]}],
-    [{"data": []}],
-    [{"data": [{"text": " "}]}],
-    [{"data": "Wrong type"}],
-    [{"id": "bA8WeHYmJko", "subtitles": []}],
-    [{"id": "bA8WeHYmJko", "subtitles": [{"language": "en", "plaintext": " "}]}],
-    [{"id": "bA8WeHYmJko", "description": "Not a transcript"}],
-])
-async def test_unusable_actor_output_is_recoverable_service_error(payload):
-    client = ApifyTranscripts(api_key="test-key", transport=httpx.MockTransport(
-        lambda request: httpx.Response(200, json=payload)))
-    with pytest.raises(RuntimeError):
-        await client.fetch(VIDEO_URL)
+async def test_fetch_joins_english_caption_snippets():
+    api = FakeApi([Snippet(" Hello "), Snippet("world"), Snippet("")])
+    text = await YouTubeCaptions(api=api).fetch("https://www.youtube.com/watch?v=R1ObuFuCFZs")
+    assert text == "Hello world"
+    assert api.calls == [("R1ObuFuCFZs", ["en"])]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [401, 429, 503])
-async def test_transcript_service_http_errors_propagate(status):
-    client = ApifyTranscripts(api_key="test-key", transport=httpx.MockTransport(
-        lambda request: httpx.Response(status)))
-    with pytest.raises(httpx.HTTPStatusError):
-        await client.fetch(VIDEO_URL)
+@pytest.mark.parametrize(
+    "url",
+    ["https://evil.example/watch?v=R1ObuFuCFZs", "https://www.youtube.com/watch?v=short", "not a url"],
+)
+async def test_fetch_refuses_anything_but_a_watch_url(url):
+    api = FakeApi([Snippet("x")])
+    with pytest.raises(ValueError):
+        await YouTubeCaptions(api=api).fetch(url)
+    assert api.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [RequestBlocked("R1ObuFuCFZs"), IpBlocked("R1ObuFuCFZs")])
+async def test_a_youtube_block_is_its_own_error(error):
+    with pytest.raises(CaptionsBlocked):
+        await YouTubeCaptions(api=FakeApi(error=error)).fetch("https://www.youtube.com/watch?v=R1ObuFuCFZs")
+
+
+@pytest.mark.asyncio
+async def test_missing_captions_are_an_ordinary_failure():
+    with pytest.raises(TranscriptsDisabled):
+        await YouTubeCaptions(api=FakeApi(error=TranscriptsDisabled("R1ObuFuCFZs"))).fetch(
+            "https://www.youtube.com/watch?v=R1ObuFuCFZs"
+        )
+
+
+@pytest.mark.asyncio
+async def test_empty_captions_are_a_failure_not_an_empty_summary():
+    with pytest.raises(RuntimeError, match="no usable"):
+        await YouTubeCaptions(api=FakeApi([Snippet("  ")])).fetch("https://www.youtube.com/watch?v=R1ObuFuCFZs")

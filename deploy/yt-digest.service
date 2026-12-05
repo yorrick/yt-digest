@@ -1,5 +1,5 @@
 [Unit]
-Description=Fetch YouTube captions, summarize with DeepSeek, and post digest
+Description=Fetch YouTube captions, summarize with DeepSeek, and deliver them to the agent hub
 After=network-online.target
 Wants=network-online.target
 

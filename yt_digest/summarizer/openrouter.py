@@ -1,5 +1,5 @@
 from yt_digest.openrouter import OpenRouterClient
-from yt_digest.transcripts import ApifyTranscripts
+from yt_digest.transcripts import YouTubeCaptions
 
 
 SUMMARY_INSTRUCTIONS = """Write a quick viewing preview of the supplied YouTube transcript.
@@ -19,7 +19,7 @@ preview, with no heading, bullets, preamble, or other formatting."""
 
 
 class OpenRouterSummarizer:
-    def __init__(self, llm: OpenRouterClient, transcripts: ApifyTranscripts):
+    def __init__(self, llm: OpenRouterClient, transcripts: YouTubeCaptions):
         self.llm = llm
         self.transcripts = transcripts
         self.backend_name = f"openrouter/{llm.model}"

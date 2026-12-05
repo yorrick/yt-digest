@@ -6,8 +6,9 @@ from pathlib import Path
 from yt_digest.models import ChannelInfo, VideoInfo
 
 MAX_SUMMARIZATION_ATTEMPTS = 3
-# Legacy exhaustion helpers below are retained for inspecting historical data.
-# The active pipeline does not increment these counts or exhaust videos.
+# A video whose captions or summary failed this many times is skipped (kept, never deleted), so a video that keeps
+# failing cannot hold up new ones (approved plan, 2026-12-03). A YouTube block is not counted: it is not the video's
+# fault (pipeline).
 
 
 class Database:
@@ -52,6 +53,27 @@ class Database:
                 )
             except sqlite3.OperationalError:
                 pass  # column already exists
+            # Skipped videos are kept, never deleted: too old to be news, or failed too many times.
+            for column in ("skipped_at TIMESTAMP", "skip_reason TEXT"):
+                try:
+                    conn.execute(f"ALTER TABLE videos ADD COLUMN {column}")
+                except sqlite3.OperationalError:
+                    pass  # column already exists
+            # One row per run, read by the agent hub (over ssh, read-only) to tell a dead or failing job.
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    started_at TIMESTAMP NOT NULL,
+                    finished_at TIMESTAMP,
+                    ok BOOLEAN,
+                    new INTEGER NOT NULL DEFAULT 0,
+                    skipped INTEGER NOT NULL DEFAULT 0,
+                    summarized INTEGER NOT NULL DEFAULT 0,
+                    failed INTEGER NOT NULL DEFAULT 0,
+                    delivered INTEGER NOT NULL DEFAULT 0,
+                    error TEXT
+                )
+            """)
 
     def insert_channel(self, channel: ChannelInfo) -> None:
         with self._connect() as conn:
@@ -108,7 +130,7 @@ class Database:
             return conn.execute(
                 """SELECT v.*, c.name as channel_name
                    FROM videos v JOIN channels c ON v.channel_pk = c.id
-                   WHERE v.processed_at IS NULL
+                   WHERE v.processed_at IS NULL AND v.skipped_at IS NULL
                    ORDER BY v.published_at, v.video_id""",
             ).fetchall()
 
@@ -135,4 +157,73 @@ class Database:
             conn.executemany(
                 "UPDATE videos SET processed_at = ?, cluster = ? WHERE video_id = ?",
                 [(now, cluster, vid) for vid in video_ids],
+            )
+
+    def deliver(self, clusters: list[tuple[str, str]]) -> None:
+        """Hand summarized videos to the agent hub: processed_at and topic for the whole batch in one transaction.
+        The hub reads processed rows after its cursor (over ssh, read-only); rows are never deleted."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.executemany(
+                "UPDATE videos SET processed_at = ?, cluster = ? WHERE video_id = ? AND processed_at IS NULL",
+                [(now, cluster, vid) for vid, cluster in clusters],
+            )
+
+    def skip_published_before(self, cutoff: datetime, reason: str) -> int:
+        """Mark pending videos published before `cutoff` as skipped (kept, not deleted); returns how many."""
+        old = [
+            v["video_id"]
+            for v in self.get_unprocessed_videos()
+            if datetime.fromisoformat(v["published_at"]) < cutoff
+        ]
+        self._skip(old, reason)
+        return len(old)
+
+    def record_failure(self, video_id: str) -> int:
+        """Count one failed caption or summary attempt; at MAX_SUMMARIZATION_ATTEMPTS the video is skipped.
+        Returns the new count."""
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE videos SET summarization_fail_count = summarization_fail_count + 1 WHERE video_id = ?",
+                (video_id,),
+            )
+            row = conn.execute(
+                "SELECT summarization_fail_count FROM videos WHERE video_id = ?", (video_id,)
+            ).fetchone()
+        count = int(row[0]) if row else 0
+        if count >= MAX_SUMMARIZATION_ATTEMPTS:
+            self._skip([video_id], f"failed {count} times")
+        return count
+
+    def _skip(self, video_ids: list[str], reason: str) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._connect() as conn:
+            conn.executemany(
+                "UPDATE videos SET skipped_at = ?, skip_reason = ? WHERE video_id = ? AND processed_at IS NULL",
+                [(now, reason, vid) for vid in video_ids],
+            )
+
+    def start_run(self) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO runs (started_at) VALUES (?)", (datetime.now(timezone.utc).isoformat(),)
+            )
+            return int(cur.lastrowid or 0)
+
+    def finish_run(self, run_id: int, ok: bool, counts: dict[str, int], error: str | None = None) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """UPDATE runs SET finished_at = ?, ok = ?, new = ?, skipped = ?, summarized = ?, failed = ?,
+                   delivered = ?, error = ? WHERE id = ?""",
+                (
+                    datetime.now(timezone.utc).isoformat(),
+                    ok,
+                    counts.get("new", 0),
+                    counts.get("skipped", 0),
+                    counts.get("summarized", 0),
+                    counts.get("failed", 0),
+                    counts.get("delivered", 0),
+                    (error or "")[:500] or None,
+                    run_id,
+                ),
             )
