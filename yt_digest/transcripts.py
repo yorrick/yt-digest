@@ -1,26 +1,32 @@
-import os
+import asyncio
 import re
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-import httpx
+import requests
+from youtube_transcript_api import RequestBlocked, YouTubeTranscriptApi
+
+TIMEOUT_S = 30  # per HTTP request; the library sets none, so one stalled video held up the run (Codex r1)
 
 
-class ApifyTranscripts:
-    """Download captions through an explicitly selected hosted scraper."""
+class CaptionsBlocked(RuntimeError):
+    """YouTube refused the request itself (not this video): stop fetching for the rest of the run."""
 
-    def __init__(
-        self,
-        api_key: str | None = None,
-        timeout: int = 120,
-        max_charge_usd: float = 0.05,
-        transport: httpx.AsyncBaseTransport | None = None,
-    ):
-        self.api_key = api_key if api_key is not None else os.environ.get("APIFY_API_KEY")
-        if not self.api_key or not self.api_key.strip():
-            raise ValueError("APIFY_API_KEY is not set")
-        self.timeout = timeout
-        self.max_charge_usd = max_charge_usd
-        self.transport = transport
+
+class _TimeoutSession(requests.Session):
+    def request(self, method, url, *args, **kwargs):  # type: ignore[override]
+        kwargs.setdefault("timeout", TIMEOUT_S)
+        return super().request(method, url, *args, **kwargs)
+
+
+class YouTubeCaptions:
+    """English captions straight from YouTube with youtube-transcript-api: no paid service.
+
+    Witnessed 2026-12-03/04 (~/work/data/yt-digest/captions-exp): 25 of 25 fetches on the Ubuntu machine over four
+    rounds three hours apart, 24 of 25 on the Mac (one RequestBlocked that cleared by the next round)."""
+
+    def __init__(self, api: Any = None):
+        self.api = api if api is not None else YouTubeTranscriptApi(http_client=_TimeoutSession())
 
     async def fetch(self, video_url: str) -> str:
         # VideoInfo constructs canonical watch URLs from RSS video IDs.
@@ -28,34 +34,11 @@ class ApifyTranscripts:
         video_id = parse_qs(url.query).get("v", [""])[0]
         if url.hostname not in {"youtube.com", "www.youtube.com"} or not re.fullmatch(r"[\w-]{11}", video_id):
             raise ValueError("Expected a YouTube watch URL with an 11-character video ID")
-        async with httpx.AsyncClient(timeout=self.timeout + 30, transport=self.transport) as client:
-            response = await client.post(
-                "https://api.apify.com/v2/acts/pintostudio~youtube-transcript-scraper/run-sync-get-dataset-items",
-                headers={"Authorization": f"Bearer {self.api_key}"},
-                params={"timeout": self.timeout, "maxTotalChargeUsd": self.max_charge_usd},
-                json={
-                    "videoUrl": video_url,
-                    "targetLanguage": "en",
-                },
-            )
-            response.raise_for_status()
         try:
-            items = response.json()
-            if not isinstance(items, list) or len(items) != 1:
-                raise ValueError("Expected exactly one video transcript")
-            # This actor returns one segment list for the single requested URL,
-            # without a video-id field. The synchronous run binds that response
-            # to our request; no shared/latest dataset is used.
-            segments = items[0]["data"]
-            if not isinstance(segments, list):
-                raise ValueError("Expected transcript segments")
-            if any(not isinstance(s, dict) or not isinstance(s.get("text"), str) for s in segments):
-                raise ValueError("Invalid transcript segment")
-            text = " ".join(s["text"].strip() for s in segments).strip()
-            if text:
-                return text
-        except (ValueError, KeyError, TypeError) as exc:
-            raise RuntimeError("Apify returned invalid caption data") from exc
-        # Empty captions can also mean an upstream block. Never consume a
-        # video's retry allowance or substitute its description for captions.
-        raise RuntimeError("Apify returned no usable English captions")
+            snippets = await asyncio.to_thread(self.api.fetch, video_id, languages=["en"])
+        except RequestBlocked as exc:  # IpBlocked is a RequestBlocked too
+            raise CaptionsBlocked(f"YouTube blocked caption requests ({type(exc).__name__})") from exc
+        text = " ".join(s.text.strip() for s in snippets if s.text.strip()).strip()
+        if not text:
+            raise RuntimeError("YouTube returned no usable English captions")
+        return text

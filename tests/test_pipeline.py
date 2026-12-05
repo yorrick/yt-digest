@@ -1,306 +1,219 @@
 # tests/test_pipeline.py
-import pytest
-from datetime import date, datetime, timezone
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
-from yt_digest.config import AppConfig, SlackConfig, OpenRouterConfig
+import pytest
+
+from yt_digest.config import AppConfig, OpenRouterConfig
 from yt_digest.db import Database
-from yt_digest.models import ChannelInfo, VideoInfo, VideoSummary, ClusterResult, ClusterGroup
+from yt_digest.models import ChannelInfo, ClusterGroup, ClusterResult, VideoInfo
+from yt_digest.transcripts import CaptionsBlocked
+
+NOW = datetime(2026, 12, 6, 13, 0, tzinfo=timezone.utc)
 
 
-def _setup_channel(db: Database) -> int:
-    channel = ChannelInfo(
-        name="Fireship",
-        youtube_handle="@Fireship",
-        channel_id="UCsBjURrPoezykLs9EqgamOA",
-    )
-    db.insert_channel(channel)
+def _channel(db: Database) -> int:
+    db.insert_channel(ChannelInfo(name="Fireship", youtube_handle="@Fireship", channel_id="UCsBjURrPoezykLs9EqgamOA"))
     return db.get_active_channels()[0]["id"]
 
 
-def _make_config(tmp_path) -> AppConfig:
-    return AppConfig(
-        db_path=str(tmp_path / "test.db"),
-        slack=SlackConfig(webhook_url="https://hooks.example.com/test"),
-        openrouter=OpenRouterConfig(model="deepseek/deepseek-v4.1-flash"),
-    )
+def _video(pk: int, vid: str, days_old: float = 1) -> VideoInfo:
+    return VideoInfo(video_id=vid, channel_pk=pk, title=f"Video {vid}", published_at=NOW - timedelta(days=days_old))
+
+
+def _config(tmp_path) -> AppConfig:
+    return AppConfig(db_path=str(tmp_path / "test.db"), openrouter=OpenRouterConfig())
+
+
+def _summarizer(side_effect=None):
+    s = AsyncMock(backend_name="openrouter/deepseek/deepseek-v4.1-flash")
+    s.summarize = AsyncMock(side_effect=side_effect or (lambda url: f"summary of {url[-11:]}"))
+    return s
+
+
+def _clusters(n: int, name: str = "AI") -> ClusterResult:
+    return ClusterResult(clusters=[ClusterGroup(name=name, video_indices=list(range(n)))])
+
+
+@contextmanager
+def _patched(new_videos, summarizer, cluster=None):
+    cluster = cluster or AsyncMock(side_effect=lambda summaries, llm: _clusters(len(summaries)))
+    with patch("yt_digest.__main__.fetch_new_videos", return_value=new_videos), \
+         patch("yt_digest.__main__.YouTubeCaptions"), \
+         patch("yt_digest.__main__.OpenRouterClient"), \
+         patch("yt_digest.__main__.OpenRouterSummarizer", return_value=summarizer), \
+         patch("yt_digest.__main__.cluster_summaries", cluster):
+        yield cluster
+
+
+def _runs(db: Database) -> list[sqlite3.Row]:
+    with db._connect() as conn:
+        return conn.execute("SELECT * FROM runs ORDER BY id").fetchall()
+
+
+async def _run(db, tmp_path, **kw):
+    from yt_digest.__main__ import run_pipeline
+
+    await run_pipeline(_config(tmp_path), db, now=NOW, **kw)
 
 
 @pytest.mark.asyncio
-async def test_normal_flow_posts_and_marks_processed(db, tmp_path):
-    """Videos get summarized, posted individually, and marked processed."""
-    channel_pk = _setup_channel(db)
-    config = _make_config(tmp_path)
+async def test_summaries_are_delivered_with_their_topic_and_the_run_is_recorded(db, tmp_path):
+    pk = _channel(db)
+    with _patched([_video(pk, "vid00000001"), _video(pk, "vid00000002")], _summarizer()):
+        await _run(db, tmp_path)
+    for vid in ("vid00000001", "vid00000002"):
+        row = db.get_video(vid)
+        assert row["processed_at"] is not None and row["cluster"] == "AI"
+        assert row["summary"] == f"summary of {vid}"
+    (run,) = _runs(db)
+    assert run["ok"] == 1 and run["finished_at"] is not None
+    assert (run["new"], run["summarized"], run["failed"], run["delivered"]) == (2, 2, 0, 2)
 
-    video = VideoInfo(
-        video_id="vid1",
-        channel_pk=channel_pk,
-        title="Test Video",
-        published_at=datetime(2026, 3, 11, tzinfo=timezone.utc),
-    )
 
-    mock_summarizer = AsyncMock(backend_name="openrouter/deepseek/deepseek-v4.1-flash")
-    mock_summarizer.summarize = AsyncMock(return_value="A great summary")
+@pytest.mark.asyncio
+async def test_videos_older_than_14_days_are_skipped_before_any_caption_fetch(db, tmp_path):
+    pk = _channel(db)
+    summarizer = _summarizer()
+    with _patched([_video(pk, "old00000001", days_old=15), _video(pk, "new00000001", days_old=13)], summarizer):
+        await _run(db, tmp_path)
+    assert [c.args[0][-11:] for c in summarizer.summarize.call_args_list] == ["new00000001"]
+    old = db.get_video("old00000001")
+    assert old["skipped_at"] is not None and old["skip_reason"] == "older than 14 days"
+    assert old["processed_at"] is None  # kept, never delivered
+    assert _runs(db)[0]["skipped"] == 1
 
-    with patch("yt_digest.__main__.fetch_new_videos", return_value=[video]), \
-         patch("yt_digest.__main__.ApifyTranscripts"), \
-         patch("yt_digest.__main__.OpenRouterClient"), \
-         patch("yt_digest.__main__.OpenRouterSummarizer", return_value=mock_summarizer), \
-         patch("yt_digest.__main__.cluster_summaries", new_callable=AsyncMock) as mock_cluster, \
-         patch("yt_digest.__main__.post_to_slack", new_callable=AsyncMock) as mock_post:
-        mock_cluster.return_value = ClusterResult(
-            clusters=[ClusterGroup(name="AI", video_indices=[0])]
+
+@pytest.mark.asyncio
+async def test_at_most_30_videos_a_run_newest_first(db, tmp_path):
+    pk = _channel(db)
+    videos = [_video(pk, f"v{i:010d}", days_old=i / 10) for i in range(35)]  # v0000000000 is the newest
+    summarizer = _summarizer()
+    with _patched(videos, summarizer):
+        await _run(db, tmp_path)
+    done = [c.args[0][-11:] for c in summarizer.summarize.call_args_list]
+    assert done == [f"v{i:010d}" for i in range(30)]
+    assert len(db.get_unprocessed_videos()) == 5  # the 5 oldest wait for the next run
+
+
+@pytest.mark.asyncio
+async def test_a_failing_video_counts_a_try_per_run_and_is_skipped_after_three(db, tmp_path):
+    pk = _channel(db)
+
+    def flaky(url):
+        if url.endswith("bad00000001"):
+            raise RuntimeError("captions disabled")
+        return "ok"
+
+    with _patched([_video(pk, "bad00000001"), _video(pk, "good0000001")], _summarizer(flaky)):
+        await _run(db, tmp_path)  # one failure must not raise or hold up the good video
+    assert db.get_video("good0000001")["processed_at"] is not None
+    assert db.get_video("bad00000001")["summarization_fail_count"] == 1
+    for _ in range(2):
+        with _patched([], _summarizer(flaky)):
+            await _run(db, tmp_path)
+    bad = db.get_video("bad00000001")
+    assert bad["skipped_at"] is not None and bad["skip_reason"] == "failed 3 times"
+    assert [r["failed"] for r in _runs(db)] == [1, 1, 1]
+    summarizer = _summarizer(flaky)
+    with _patched([], summarizer):
+        await _run(db, tmp_path)
+    summarizer.summarize.assert_not_called()  # given up: no fourth try
+
+
+@pytest.mark.asyncio
+async def test_a_youtube_block_stops_captions_counts_no_try_and_fails_the_run(db, tmp_path):
+    pk = _channel(db)
+    calls = []
+
+    def blocked_after_first(url):
+        calls.append(url)
+        if len(calls) > 1:
+            raise CaptionsBlocked("YouTube blocked caption requests (RequestBlocked)")
+        return "ok"
+
+    videos = [_video(pk, f"v{i:010d}", days_old=i) for i in range(4)]
+    with _patched(videos, _summarizer(blocked_after_first)), pytest.raises(RuntimeError, match="blocked"):
+        await _run(db, tmp_path)
+    assert len(calls) == 2  # stopped at the block
+    assert db.get_video("v0000000000")["processed_at"] is not None  # what was summarized is still delivered
+    assert all(db.get_video(f"v{i:010d}")["summarization_fail_count"] == 0 for i in range(4))
+    (run,) = _runs(db)
+    assert run["ok"] == 0 and "blocked" in run["error"] and run["delivered"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_summary_stored_before_a_crash_is_delivered_without_a_new_fetch(db, tmp_path):
+    pk = _channel(db)
+    db.insert_video(_video(pk, "saved000001"))
+    db.store_summary("saved000001", "kept summary", "openrouter/x")
+    summarizer = _summarizer()
+    with _patched([], summarizer):
+        await _run(db, tmp_path)
+    summarizer.summarize.assert_not_called()
+    assert db.get_video("saved000001")["processed_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_a_grouping_failure_delivers_nothing_keeps_the_summaries_and_records_the_error(db, tmp_path):
+    pk = _channel(db)
+    cluster = AsyncMock(side_effect=RuntimeError("OpenRouter down"))
+    with _patched([_video(pk, "vid00000001")], _summarizer(), cluster), pytest.raises(RuntimeError, match="down"):
+        await _run(db, tmp_path)
+    row = db.get_video("vid00000001")
+    assert row["processed_at"] is None and row["summary"] is not None
+    (run,) = _runs(db)
+    assert run["ok"] == 0 and "OpenRouter down" in run["error"]
+
+
+@pytest.mark.asyncio
+async def test_a_video_in_two_topics_is_delivered_once_under_the_first(db, tmp_path):
+    pk = _channel(db)
+    cluster = AsyncMock(
+        return_value=ClusterResult(
+            clusters=[ClusterGroup(name="A", video_indices=[0, 1]), ClusterGroup(name="B", video_indices=[0])]
         )
-        from yt_digest.__main__ import run_pipeline
-        await run_pipeline(config, db)
-
-    # Video should be marked processed
-    row = db.get_video("vid1")
-    assert row["processed_at"] is not None
-    assert row["summary"] == "A great summary"
-    mock_post.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_summarization_failure_leaves_video_pending(db, tmp_path):
-    """Failed summarization stays pending without consuming retry allowance."""
-    channel_pk = _setup_channel(db)
-    config = _make_config(tmp_path)
-
-    video = VideoInfo(
-        video_id="fail1",
-        channel_pk=channel_pk,
-        title="Failing Video",
-        published_at=datetime(2026, 3, 11, tzinfo=timezone.utc),
     )
-
-    mock_summarizer = AsyncMock(backend_name="openrouter/deepseek/deepseek-v4.1-flash")
-    mock_summarizer.summarize = AsyncMock(side_effect=Exception("subtitles disabled"))
-
-    with patch("yt_digest.__main__.fetch_new_videos", return_value=[video]), \
-         patch("yt_digest.__main__.ApifyTranscripts"), \
-         patch("yt_digest.__main__.OpenRouterClient"), \
-         patch("yt_digest.__main__.OpenRouterSummarizer", return_value=mock_summarizer), \
-         patch("yt_digest.__main__.cluster_summaries", new_callable=AsyncMock) as mock_cluster, \
-         patch("yt_digest.__main__.post_to_slack", new_callable=AsyncMock) as mock_post:
-        mock_cluster.return_value = ClusterResult(clusters=[])
-        from yt_digest.__main__ import run_pipeline
-        with pytest.raises(RuntimeError, match="remain pending"):
-            await run_pipeline(config, db)
-
-    row = db.get_video("fail1")
-    assert row["summarization_fail_count"] == 0
-    assert row["processed_at"] is None
+    with _patched([_video(pk, "vid00000001"), _video(pk, "vid00000002")], _summarizer(), cluster):
+        await _run(db, tmp_path)
+    assert db.get_video("vid00000001")["cluster"] == "A"
+    assert _runs(db)[0]["delivered"] == 2
 
 
 @pytest.mark.asyncio
-async def test_service_outage_does_not_exhaust_or_post_video(db, tmp_path):
-    """An upstream outage must remain recoverable even after prior failures."""
-    channel_pk = _setup_channel(db)
-    video = VideoInfo(video_id="outage1", channel_pk=channel_pk, title="Outage",
-                      published_at=datetime(2026, 9, 22, tzinfo=timezone.utc))
-    db.insert_video(video)
-    db.increment_fail_count("outage1")
-    db.increment_fail_count("outage1")
-    summarizer = AsyncMock()
-    summarizer.summarize.side_effect = RuntimeError("Upstream HTTP 429")
-    with patch("yt_digest.__main__.fetch_new_videos", return_value=[]), \
-         patch("yt_digest.__main__.ApifyTranscripts"), \
-         patch("yt_digest.__main__.OpenRouterClient"), \
-         patch("yt_digest.__main__.OpenRouterSummarizer", return_value=summarizer), \
-         patch("yt_digest.__main__.post_to_slack", new_callable=AsyncMock) as post:
-        from yt_digest.__main__ import run_pipeline
-        with pytest.raises(RuntimeError, match="remain pending"):
-            await run_pipeline(_make_config(tmp_path), db)
-    row = db.get_video("outage1")
-    assert row["summarization_fail_count"] == 2
-    assert row["processed_at"] is None
-    post.assert_not_called()
+async def test_dry_run_stores_and_delivers_nothing(db, tmp_path, capsys):
+    pk = _channel(db)
+    with _patched([_video(pk, "vid00000001")], _summarizer()):
+        await _run(db, tmp_path, dry_run=True)
+    row = db.get_video("vid00000001")
+    assert row["summary"] is None and row["processed_at"] is None
+    assert _runs(db) == []
+    assert "summary of vid00000001" in capsys.readouterr().out
 
 
 @pytest.mark.asyncio
-async def test_previously_exhausted_pending_video_is_retried(db, tmp_path):
-    """Legacy failure counts must not prevent a real summary from being delivered."""
-    channel_pk = _setup_channel(db)
-    config = _make_config(tmp_path)
-
-    video = VideoInfo(
-        video_id="exhaust1",
-        channel_pk=channel_pk,
-        title="Exhausted Video",
-        published_at=datetime(2026, 3, 11, tzinfo=timezone.utc),
-    )
-    db.insert_video(video)
-    for _ in range(3):
-        db.increment_fail_count("exhaust1")
-
-    with patch("yt_digest.__main__.fetch_new_videos", return_value=[]), \
-         patch("yt_digest.__main__.ApifyTranscripts"), \
-         patch("yt_digest.__main__.OpenRouterClient"), \
-         patch("yt_digest.__main__.OpenRouterSummarizer") as mock_cls, \
-         patch("yt_digest.__main__.cluster_summaries", new_callable=AsyncMock) as mock_cluster, \
-         patch("yt_digest.__main__.post_to_slack", new_callable=AsyncMock) as mock_post:
-        mock_cls.return_value = AsyncMock(backend_name="openrouter/deepseek/deepseek-v4.1-flash")
-        mock_cls.return_value.summarize.return_value = "Recovered real summary"
-        mock_cluster.return_value = ClusterResult(clusters=[])
-        from yt_digest.__main__ import run_pipeline
-        await run_pipeline(config, db)
-
-    row = db.get_video("exhaust1")
-    assert row["processed_at"] is not None
-    assert row["summary"] == "Recovered real summary"
-    assert "Summary unavailable" not in str(mock_post.call_args)
-    mock_post.assert_called()
+async def test_each_delivery_gets_a_rising_sequence_whatever_the_clock_says(db, tmp_path):
+    # Codex r1 P1: a wall-clock cursor misses rows delivered after the clock steps back
+    pk = _channel(db)
+    with _patched([_video(pk, "vid00000001"), _video(pk, "vid00000002")], _summarizer()):
+        await _run(db, tmp_path)
+    with patch("yt_digest.db.datetime") as fake:
+        fake.now.return_value = datetime(2020, 1, 1, tzinfo=timezone.utc)  # the clock went back years
+        fake.fromisoformat = datetime.fromisoformat
+        with _patched([_video(pk, "vid00000003")], _summarizer()):
+            await _run(db, tmp_path)
+    seqs = {v: db.get_video(v)["delivered_seq"] for v in ("vid00000001", "vid00000002", "vid00000003")}
+    assert sorted(seqs.values()) == [1, 2, 3] and seqs["vid00000003"] == 3
 
 
 @pytest.mark.asyncio
-async def test_crash_recovery_picks_up_unsummarized_video(db, tmp_path):
-    """Video inserted but not summarized (simulating crash) gets summarized on next run."""
-    channel_pk = _setup_channel(db)
-    config = _make_config(tmp_path)
-
-    # Simulate a previous crashed run: video in DB with no summary
-    video = VideoInfo(
-        video_id="orphan1",
-        channel_pk=channel_pk,
-        title="Orphaned Video",
-        published_at=datetime(2026, 3, 11, tzinfo=timezone.utc),
-    )
-    db.insert_video(video)
-    # No summary stored — simulates crash after insert but before summarize
-
-    mock_summarizer = AsyncMock(backend_name="openrouter/deepseek/deepseek-v4.1-flash")
-    mock_summarizer.summarize = AsyncMock(return_value="Recovered summary")
-
-    # fetch_new_videos returns [] because video already exists in DB
-    with patch("yt_digest.__main__.fetch_new_videos", return_value=[]), \
-         patch("yt_digest.__main__.ApifyTranscripts"), \
-         patch("yt_digest.__main__.OpenRouterClient"), \
-         patch("yt_digest.__main__.OpenRouterSummarizer", return_value=mock_summarizer), \
-         patch("yt_digest.__main__.cluster_summaries", new_callable=AsyncMock) as mock_cluster, \
-         patch("yt_digest.__main__.post_to_slack", new_callable=AsyncMock) as mock_post:
-        mock_cluster.return_value = ClusterResult(
-            clusters=[ClusterGroup(name="Recovered", video_indices=[0])]
-        )
-        from yt_digest.__main__ import run_pipeline
-        await run_pipeline(config, db)
-
-    row = db.get_video("orphan1")
-    assert row["summary"] == "Recovered summary"
-    assert row["processed_at"] is not None
-    mock_summarizer.summarize.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_partial_slack_failure_leaves_failed_unprocessed(db, tmp_path):
-    """When Slack fails for one video, only the successful ones get marked processed."""
-    channel_pk = _setup_channel(db)
-    config = _make_config(tmp_path)
-
-    v1 = VideoInfo(
-        video_id="ok1",
-        channel_pk=channel_pk,
-        title="OK Video",
-        published_at=datetime(2026, 3, 11, tzinfo=timezone.utc),
-    )
-    v2 = VideoInfo(
-        video_id="slack_fail1",
-        channel_pk=channel_pk,
-        title="Slack Fail Video",
-        published_at=datetime(2026, 3, 11, tzinfo=timezone.utc),
-    )
-
-    mock_summarizer = AsyncMock(backend_name="openrouter/deepseek/deepseek-v4.1-flash")
-    mock_summarizer.summarize = AsyncMock(return_value="A summary")
-
-    call_count = 0
-
-    async def mock_post_side_effect(webhook_url, messages):
-        nonlocal call_count
-        call_count += 1
-        # Fail on the second call
-        if call_count == 2:
-            raise Exception("Slack webhook timeout")
-
-    with patch("yt_digest.__main__.fetch_new_videos", return_value=[v1, v2]), \
-         patch("yt_digest.__main__.ApifyTranscripts"), \
-         patch("yt_digest.__main__.OpenRouterClient"), \
-         patch("yt_digest.__main__.OpenRouterSummarizer", return_value=mock_summarizer), \
-         patch("yt_digest.__main__.cluster_summaries", new_callable=AsyncMock) as mock_cluster, \
-         patch("yt_digest.__main__.post_to_slack", new_callable=AsyncMock) as mock_post:
-        mock_cluster.return_value = ClusterResult(
-            clusters=[ClusterGroup(name="Test", video_indices=[0, 1])]
-        )
-        mock_post.side_effect = mock_post_side_effect
-        from yt_digest.__main__ import run_pipeline
-        with pytest.raises(RuntimeError, match="Slack delivery failed"):
-            await run_pipeline(config, db)
-
-    # First video should be processed (Slack succeeded)
-    row1 = db.get_video("ok1")
-    assert row1["processed_at"] is not None
-
-    # Second video should NOT be processed (Slack failed)
-    row2 = db.get_video("slack_fail1")
-    assert row2["processed_at"] is None
-    assert row2["summary"] == "A summary"  # summary is stored, just not posted
-
-
-@pytest.mark.asyncio
-async def test_dry_run_never_posts_or_marks_processed(db, tmp_path, capsys):
-    channel_pk = _setup_channel(db)
-    video = VideoInfo(video_id="dryrun1", channel_pk=channel_pk, title="Dry run",
-                      published_at=datetime(2026, 9, 22, tzinfo=timezone.utc))
-    summarizer = AsyncMock(backend_name="openrouter/deepseek/deepseek-v4.1-flash")
-    summarizer.summarize.return_value = "A verified summary"
-    with patch("yt_digest.__main__.fetch_new_videos", return_value=[video]), \
-         patch("yt_digest.__main__.ApifyTranscripts"), \
-         patch("yt_digest.__main__.OpenRouterClient"), \
-         patch("yt_digest.__main__.OpenRouterSummarizer", return_value=summarizer), \
-         patch("yt_digest.__main__.post_to_slack", new_callable=AsyncMock) as post:
-        from yt_digest.__main__ import run_pipeline
-        await run_pipeline(_make_config(tmp_path), db, dry_run=True)
-    post.assert_not_called()
-    assert db.get_video("dryrun1")["processed_at"] is None
-    assert "A verified summary" in capsys.readouterr().out
-
-
-@pytest.mark.asyncio
-async def test_one_missing_transcript_does_not_block_other_summaries(db, tmp_path):
-    channel_pk = _setup_channel(db)
-    videos = [VideoInfo(video_id=v, channel_pk=channel_pk, title=v,
-                        published_at=datetime(2026, 9, 22, tzinfo=timezone.utc))
-              for v in ["bad_caption", "good_caption"]]
-    summarizer = AsyncMock(backend_name="openrouter/deepseek/deepseek-v4.1-flash")
-    summarizer.summarize.side_effect = [RuntimeError("Empty captions"), "Real summary"]
-    with patch("yt_digest.__main__.fetch_new_videos", return_value=videos), \
-         patch("yt_digest.__main__.ApifyTranscripts"), \
-         patch("yt_digest.__main__.OpenRouterClient"), \
-         patch("yt_digest.__main__.OpenRouterSummarizer", return_value=summarizer), \
-         patch("yt_digest.__main__.post_to_slack", new_callable=AsyncMock) as post:
-        from yt_digest.__main__ import run_pipeline
-        with pytest.raises(RuntimeError, match="bad_caption"):
-            await run_pipeline(_make_config(tmp_path), db)
-    assert db.get_video("bad_caption")["processed_at"] is None
-    assert db.get_video("good_caption")["processed_at"] is not None
-    post.assert_called_once()
-    assert "Real summary" in str(post.call_args)
-
-
-@pytest.mark.asyncio
-async def test_duplicate_cluster_indices_do_not_duplicate_slack_posts(db, tmp_path):
-    channel_pk = _setup_channel(db)
-    video = VideoInfo(video_id="once", channel_pk=channel_pk, title="Only once",
-                      published_at=datetime(2026, 9, 22, tzinfo=timezone.utc))
-    summarizer = AsyncMock(backend_name="openrouter/deepseek/deepseek-v4.1-flash")
-    summarizer.summarize.return_value = "Real summary"
-    with patch("yt_digest.__main__.fetch_new_videos", return_value=[video]), \
-         patch("yt_digest.__main__.ApifyTranscripts"), \
-         patch("yt_digest.__main__.OpenRouterClient"), \
-         patch("yt_digest.__main__.OpenRouterSummarizer", return_value=summarizer), \
-         patch("yt_digest.__main__.cluster_summaries", new_callable=AsyncMock) as cluster, \
-         patch("yt_digest.__main__.post_to_slack", new_callable=AsyncMock) as post:
-        cluster.return_value = ClusterResult(clusters=[ClusterGroup(name="AI", video_indices=[0, 0])])
-        from yt_digest.__main__ import run_pipeline
-        await run_pipeline(_make_config(tmp_path), db)
-    post.assert_called_once()
+async def test_dry_run_never_summarizes_a_video_older_than_14_days(db, tmp_path):
+    # Codex r1 P2: dry-run skipped nothing and summarized a 90-day-old video
+    pk = _channel(db)
+    summarizer = _summarizer()
+    with _patched([_video(pk, "old00000001", days_old=90)], summarizer):
+        await _run(db, tmp_path, dry_run=True)
+    summarizer.summarize.assert_not_called()
+    assert db.get_video("old00000001")["skipped_at"] is None  # and dry-run writes no skip either
