@@ -10,7 +10,7 @@ Each video gets a viewing preview: three short sentences, up to 65 words, coveri
 uv sync --all-extras --frozen
 ```
 
-The daily service sources `~/.ssh/openrouter-aura.sh`, which must export `OPENROUTER_API_KEY`. Restrict it to the account owner with `chmod 600`. Never commit credentials.
+The daily service sources `~/.ssh/openrouter-yorrick.sh` (Yorrick's own OpenRouter key; AURA's key must not be used here), which must export `OPENROUTER_API_KEY`. Restrict it to the account owner with `chmod 600`. Never commit credentials.
 
 ```fish
 uv run python -m yt_digest --init
