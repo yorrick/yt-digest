@@ -12,7 +12,7 @@ from yt_digest.db import Database
 from yt_digest.fetcher import fetch_new_videos
 from yt_digest.clusterer import cluster_summaries
 from yt_digest.models import VideoSummary
-from yt_digest.openrouter import OpenRouterClient
+from yt_digest.openrouter import KeyRefused, OpenRouterClient
 from yt_digest.transcripts import CaptionsBlocked, YouTubeCaptions
 from yt_digest.summarizer.openrouter import OpenRouterSummarizer
 
@@ -79,7 +79,7 @@ async def _run(
     db: Database, llm: OpenRouterClient, summarizer: OpenRouterSummarizer, counts: dict[str, int],
     dry_run: bool, now: datetime,
 ) -> str | None:
-    """One run; returns why captions stopped early (a YouTube block), or None."""
+    """One run; returns why it stopped early (YouTube blocking captions, or OpenRouter refusing the key), or None."""
     logger.info("Fetching new videos...")
     new_videos = fetch_new_videos(db)
     for video in new_videos:
@@ -103,10 +103,11 @@ async def _run(
         video_id = video_row["video_id"]
         try:
             summary = await summarizer.summarize(video_row["url"])
-        except CaptionsBlocked as exc:
-            # YouTube refuses the requests themselves: stop for today, and do not count it against the video
+        except (CaptionsBlocked, KeyRefused) as exc:
+            # YouTube refuses the requests themselves, or OpenRouter the key: stop for today, and do not count it
+            # against the video (the run is recorded as failed, which the agent hub reports)
             blocked = str(exc)
-            logger.warning("Stopping captions for this run: {}", exc)
+            logger.warning("Stopping this run: {}", exc)
             break
         except Exception as exc:  # noqa: BLE001 - one video must not hold up the others
             counts["failed"] += 1

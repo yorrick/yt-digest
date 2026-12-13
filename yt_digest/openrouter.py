@@ -1,6 +1,30 @@
 import os
+import re
 
 import httpx
+
+
+class KeyRefused(RuntimeError):
+    """OpenRouter refused the key itself, not this video: 401 (bad key), 402 (no credit) or a 403 from a key limit.
+    No video can be summarized until someone fixes the key, so the run stops without counting a try against any video
+    (2026-12-12/13: the AURA key hit its $120 cap and every video burned a try while each run still said ok)."""
+
+
+def _refusal(response: httpx.Response) -> KeyRefused | None:
+    """A KeyRefused when the response refuses the key; None for anything about the request itself."""
+    code = response.status_code
+    if code not in (401, 402, 403):
+        return None
+    try:
+        error = response.json().get("error") or {}
+    except (ValueError, AttributeError):
+        error = {}
+    error = error if isinstance(error, dict) else {}
+    metadata = error.get("metadata") if isinstance(error.get("metadata"), dict) else {}
+    if code == 403 and not metadata.get("limit_source"):
+        return None  # a 403 without a key limit (a flagged input, say) is about this video only
+    message = re.sub(r"https?://\S+", "<link>", " ".join(str(error.get("message") or "").split()))[:200]
+    return KeyRefused(f"OpenRouter refused the key ({code})" + (f": {message}" if message else ""))
 
 
 class OpenRouterClient:
@@ -36,6 +60,9 @@ class OpenRouterClient:
                     "provider": {"only": [self.provider], "allow_fallbacks": False},
                 },
             )
+            refused = _refusal(response)
+            if refused:
+                raise refused
             response.raise_for_status()
         try:
             payload = response.json()
