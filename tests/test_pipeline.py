@@ -165,6 +165,19 @@ async def test_a_refused_key_stops_the_run_counts_no_try_and_fails_the_run(db, t
 
 
 @pytest.mark.asyncio
+async def test_a_key_refused_while_grouping_keeps_the_summaries_and_fails_the_run(db, tmp_path):
+    pk = _channel(db)
+    cluster = AsyncMock(side_effect=KeyRefused("OpenRouter refused the key (403): Key limit exceeded"))
+    with _patched([_video(pk, "v0000000001")], _summarizer(), cluster), pytest.raises(KeyRefused):
+        await _run(db, tmp_path)
+    video = db.get_video("v0000000001")
+    assert video["summary"] is not None and video["processed_at"] is None  # kept, delivered by a later run
+    assert video["summarization_fail_count"] == 0
+    (run,) = _runs(db)
+    assert run["ok"] == 0 and "refused the key" in run["error"] and run["finished_at"] is not None
+
+
+@pytest.mark.asyncio
 async def test_a_summary_stored_before_a_crash_is_delivered_without_a_new_fetch(db, tmp_path):
     pk = _channel(db)
     db.insert_video(_video(pk, "saved000001"))
