@@ -3,7 +3,7 @@ import json
 import httpx
 import pytest
 
-from yt_digest.openrouter import OpenRouterClient
+from yt_digest.openrouter import KeyRefused, OpenRouterClient
 
 
 @pytest.mark.asyncio
@@ -44,10 +44,42 @@ async def test_invalid_completion_fails_visibly(payload):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [401, 402, 429, 503])
+@pytest.mark.parametrize("status", [429, 500, 503])
 async def test_http_errors_are_not_summaries(status):
     client = OpenRouterClient(api_key="test-key", transport=httpx.MockTransport(
         lambda request: httpx.Response(status)))
+    with pytest.raises(httpx.HTTPStatusError):
+        await client.complete("Summarize", "Transcript")
+
+
+# The 403 OpenRouter returned on 2026-12-13, when the AURA key hit its $120 cap (~/work/data/yt-digest/).
+KEY_LIMIT_403 = {"error": {
+    "message": "Key limit exceeded (total limit). Manage it using https://openrouter.ai/workspaces/default/keys/1f9b "
+               "$120.10 of $120.00 used; does not reset. Limit: Per-API key limit.",
+    "code": 403,
+    "metadata": {"limit_source": "openrouter_key_limit", "remedy_hint": "Raise or remove this API key's usage limit"},
+}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status, payload, words", [
+    (403, KEY_LIMIT_403, "Key limit exceeded"),
+    (402, {"error": {"message": "Insufficient credits", "code": 402}}, "Insufficient credits"),
+    (401, None, "401"),
+])
+async def test_a_refused_key_raises_key_refused(status, payload, words):
+    client = OpenRouterClient(api_key="test-key", transport=httpx.MockTransport(
+        lambda request: httpx.Response(status, json=payload) if payload else httpx.Response(status)))
+    with pytest.raises(KeyRefused, match=words) as caught:
+        await client.complete("Summarize", "Transcript")
+    assert "https://" not in str(caught.value)  # the key's management link stays out of logs and the hub
+
+
+@pytest.mark.asyncio
+async def test_a_403_about_the_input_is_an_ordinary_failure():
+    flagged = {"error": {"message": "Input flagged", "code": 403, "metadata": {"reasons": ["x"], "flagged_input": "y"}}}
+    client = OpenRouterClient(api_key="test-key", transport=httpx.MockTransport(
+        lambda request: httpx.Response(403, json=flagged)))
     with pytest.raises(httpx.HTTPStatusError):
         await client.complete("Summarize", "Transcript")
 

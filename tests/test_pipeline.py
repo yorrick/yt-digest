@@ -9,6 +9,7 @@ import pytest
 from yt_digest.config import AppConfig, OpenRouterConfig
 from yt_digest.db import Database
 from yt_digest.models import ChannelInfo, ClusterGroup, ClusterResult, VideoInfo
+from yt_digest.openrouter import KeyRefused
 from yt_digest.transcripts import CaptionsBlocked
 
 NOW = datetime(2026, 12, 6, 13, 0, tzinfo=timezone.utc)
@@ -142,6 +143,38 @@ async def test_a_youtube_block_stops_captions_counts_no_try_and_fails_the_run(db
     assert all(db.get_video(f"v{i:010d}")["summarization_fail_count"] == 0 for i in range(4))
     (run,) = _runs(db)
     assert run["ok"] == 0 and "blocked" in run["error"] and run["delivered"] == 1
+
+
+@pytest.mark.asyncio
+async def test_a_refused_key_stops_the_run_counts_no_try_and_fails_the_run(db, tmp_path):
+    # 2026-12-12/13: the key hit its cap, every video burned a try and the run still said ok, so nothing alarmed
+    pk = _channel(db)
+    calls = []
+
+    def refused(url):
+        calls.append(url)
+        raise KeyRefused("OpenRouter refused the key (403): Key limit exceeded (total limit)")
+
+    videos = [_video(pk, f"v{i:010d}", days_old=i) for i in range(4)]
+    with _patched(videos, _summarizer(refused)), pytest.raises(RuntimeError, match="refused the key"):
+        await _run(db, tmp_path)
+    assert len(calls) == 1  # stopped at the first refusal
+    assert all(db.get_video(f"v{i:010d}")["summarization_fail_count"] == 0 for i in range(4))
+    (run,) = _runs(db)
+    assert run["ok"] == 0 and "refused the key" in run["error"] and run["failed"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_key_refused_while_grouping_keeps_the_summaries_and_fails_the_run(db, tmp_path):
+    pk = _channel(db)
+    cluster = AsyncMock(side_effect=KeyRefused("OpenRouter refused the key (403): Key limit exceeded"))
+    with _patched([_video(pk, "v0000000001")], _summarizer(), cluster), pytest.raises(KeyRefused):
+        await _run(db, tmp_path)
+    video = db.get_video("v0000000001")
+    assert video["summary"] is not None and video["processed_at"] is None  # kept, delivered by a later run
+    assert video["summarization_fail_count"] == 0
+    (run,) = _runs(db)
+    assert run["ok"] == 0 and "refused the key" in run["error"] and run["finished_at"] is not None
 
 
 @pytest.mark.asyncio
