@@ -7,13 +7,21 @@ from loguru import logger
 
 from yt_digest.db import Database
 from yt_digest.models import VideoInfo
+from yt_digest.pacing import pace_youtube
 
 ATOM_NS = "http://www.w3.org/2005/Atom"
 YT_NS = "http://www.youtube.com/xml/schemas/2015"
 
 
+class FeedRateLimited(RuntimeError):
+    def __init__(self, videos: list[VideoInfo]):
+        super().__init__("YouTube rate-limited feed requests (HTTP 429)")
+        self.videos = videos
+
+
 def _fetch_feed_xml(rss_url: str) -> str:
-    resp = httpx.get(rss_url, timeout=30, follow_redirects=True)
+    with httpx.Client(timeout=30, follow_redirects=True, event_hooks={"request": [pace_youtube]}) as client:
+        resp = client.get(rss_url)
     resp.raise_for_status()
     return resp.text
 
@@ -56,6 +64,8 @@ def fetch_new_videos(db: Database) -> list[VideoInfo]:
                 if not db.video_exists(video.video_id):
                     new_videos.append(video)
         except Exception as e:
+            if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 429:
+                raise FeedRateLimited(new_videos) from e
             logger.warning("Failed to fetch RSS for channel {}: {}", ch["youtube_handle"], e)
             continue
 
