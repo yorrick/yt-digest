@@ -9,7 +9,7 @@ from loguru import logger
 
 from yt_digest.config import AppConfig, load_config
 from yt_digest.db import Database
-from yt_digest.fetcher import fetch_new_videos
+from yt_digest.fetcher import FeedRateLimited, fetch_new_videos
 from yt_digest.clusterer import cluster_summaries
 from yt_digest.models import VideoSummary
 from yt_digest.openrouter import KeyRefused, OpenRouterClient
@@ -81,11 +81,21 @@ async def _run(
 ) -> str | None:
     """One run; returns why it stopped early (YouTube blocking captions, or OpenRouter refusing the key), or None."""
     logger.info("Fetching new videos...")
-    new_videos = fetch_new_videos(db)
+    feed_error = None
+    try:
+        new_videos = fetch_new_videos(db)
+    except FeedRateLimited as exc:
+        # Keep discoveries from earlier feeds even if they age out before tomorrow.
+        new_videos = exc.videos
+        feed_error = str(exc)
     for video in new_videos:
         db.insert_video(video)
     counts["new"] = len(new_videos)
     logger.info("Inserted {} new videos", len(new_videos))
+
+    if feed_error:
+        logger.warning("Stopping this run: {}", feed_error)
+        return feed_error
 
     # The age skip comes before any caption fetch, so an old backlog costs nothing.
     if not dry_run:

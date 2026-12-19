@@ -6,6 +6,8 @@ from urllib.parse import parse_qs, urlsplit
 import requests
 from youtube_transcript_api import RequestBlocked, YouTubeTranscriptApi
 
+from yt_digest.pacing import pace_youtube
+
 TIMEOUT_S = 30  # per HTTP request; the library sets none, so one stalled video held up the run (Codex r1)
 
 
@@ -14,6 +16,10 @@ class CaptionsBlocked(RuntimeError):
 
 
 class _TimeoutSession(requests.Session):
+    def send(self, request, **kwargs):
+        pace_youtube(request)
+        return super().send(request, **kwargs)
+
     def request(self, method, url, *args, **kwargs):  # type: ignore[override]
         kwargs.setdefault("timeout", TIMEOUT_S)
         return super().request(method, url, *args, **kwargs)
