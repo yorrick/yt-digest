@@ -60,6 +60,40 @@ async def _run(db, tmp_path, **kw):
     await run_pipeline(_config(tmp_path), db, now=NOW, **kw)
 
 
+@pytest.fixture(autouse=True)
+def video_clock():
+    clock = [0.0]
+
+    async def advance(delay):
+        clock[0] += delay
+
+    with patch("yt_digest.pacing.monotonic", lambda: clock[0]), \
+         patch("yt_digest.pacing.sleep", advance):
+        yield clock
+
+
+@pytest.mark.asyncio
+async def test_video_starts_count_processing_time_and_failures(db, tmp_path, video_clock):
+    starts = []
+
+    def attempt(url):
+        starts.append(video_clock[0])
+        if len(starts) == 1:
+            video_clock[0] += 17
+            raise RuntimeError("no captions")
+        if len(starts) == 2:
+            video_clock[0] += 75
+        return "summary"
+
+    pk = _channel(db)
+    videos = [_video(pk, f"v{i:010d}") for i in range(4)]
+    with _patched(videos, _summarizer(attempt)):
+        await _run(db, tmp_path)
+    assert starts == [0, 60, 135, 195]
+    assert video_clock[0] == 195  # no sleep after the final video
+    assert _runs(db)[0]["delivered"] == 3
+
+
 @pytest.mark.asyncio
 async def test_summaries_are_delivered_with_their_topic_and_the_run_is_recorded(db, tmp_path):
     pk = _channel(db)
