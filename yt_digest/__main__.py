@@ -13,6 +13,7 @@ from yt_digest.fetcher import FeedRateLimited, fetch_new_videos
 from yt_digest.clusterer import cluster_summaries
 from yt_digest.models import VideoSummary
 from yt_digest.openrouter import KeyRefused, OpenRouterClient
+from yt_digest.pacing import pace_video
 from yt_digest.transcripts import CaptionsBlocked, YouTubeCaptions
 from yt_digest.summarizer.openrouter import OpenRouterSummarizer
 
@@ -109,7 +110,9 @@ async def _run(
     ]  # in a dry run nothing was skipped above: the age limit still holds (Codex r1)
     pending.sort(key=lambda v: (v["published_at"], v["video_id"]), reverse=True)  # newest first
     blocked = None
+    previous_start = None
     for i, video_row in enumerate(pending[:MAX_PER_RUN], 1):
+        previous_start = await pace_video(previous_start)
         video_id = video_row["video_id"]
         try:
             summary = await summarizer.summarize(video_row["url"])
